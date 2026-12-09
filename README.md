@@ -30,13 +30,13 @@ Times are measured from the start of the last real request, the same reference c
 The package is not published to npm. Install it from Git:
 
 ```sh
-pi install git:github.com/howarewoo/pi-cache-warm
+pi install git:github.com/woostack-labs/pi-cache-warm
 ```
 
 or from a local clone:
 
 ```sh
-git clone https://github.com/howarewoo/pi-cache-warm
+git clone https://github.com/woostack-labs/pi-cache-warm
 pi install ./pi-cache-warm
 ```
 
@@ -44,7 +44,7 @@ Add `--local` (`-l`) to write the entry to a project's `.pi/settings.json` inste
 
 ```json
 {
-  "packages": ["git:github.com/howarewoo/pi-cache-warm"]
+  "packages": ["git:github.com/woostack-labs/pi-cache-warm"]
 }
 ```
 
@@ -62,12 +62,12 @@ There is nothing to configure. The thresholds above are constants in [`src/polic
 
 ### Hooks it avoids
 
-The extension registers no `turn_end` or `agent_before_settle` handler. Pi only runs those boundaries when some extension listens to them, and when it does it rebuilds the session's message list from the transcript after every turn. In a compacted session the rebuilt messages are new objects, so core's warmer no longer recognises the request it is holding and stops warming. Leaving those hooks out keeps core's warmer working, and compacted sessions keep warming; a test runs pi's real `AgentSession` through a compaction to check this. The same problem was fixed in [pi-model-chain#16](https://github.com/howarewoo/pi-model-chain/pull/16).
+The extension registers no `turn_end` or `agent_before_settle` handler. Pi only runs those boundaries when some extension listens to them, and when it does it rebuilds the session's message list from the transcript after every turn. In a compacted session the rebuilt messages are new objects, so core's warmer no longer recognises the request it is holding and stops warming. Leaving those hooks out keeps core's warmer working, and compacted sessions keep warming; a test runs pi's real `AgentSession` through a compaction to check this. The same problem was fixed in [pi-model-chain#16](https://github.com/woostack-labs/pi-model-chain/pull/16).
 
 ## Uninstall
 
 ```sh
-pi remove git:github.com/howarewoo/pi-cache-warm
+pi remove git:github.com/woostack-labs/pi-cache-warm
 ```
 
 or delete the entry from `packages` in the settings file you added it to. New sessions then use pi core's warming alone. The extension stores no state outside the session's own usage entries.

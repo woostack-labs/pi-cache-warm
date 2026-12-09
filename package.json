@@ -11,15 +11,15 @@
     "pi-package",
     "prompt-cache"
   ],
-  "homepage": "https://github.com/howarewoo/pi-cache-warm#readme",
+  "homepage": "https://github.com/woostack-labs/pi-cache-warm#readme",
   "bugs": {
-    "url": "https://github.com/howarewoo/pi-cache-warm/issues"
+    "url": "https://github.com/woostack-labs/pi-cache-warm/issues"
   },
   "license": "MIT",
   "author": "Adam Woo",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/howarewoo/pi-cache-warm.git"
+    "url": "git+https://github.com/woostack-labs/pi-cache-warm.git"
   },
   "files": [
     "index.ts",
