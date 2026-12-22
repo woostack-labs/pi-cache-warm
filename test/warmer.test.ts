@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { IdleWarmer, type CacheWarmingMode, type WarmerHost } from "../src/warmer.ts";
+import type { CacheWarmingMode } from "@earendil-works/pi-coding-agent";
+import { IdleWarmer, type WarmerHost } from "../src/warmer.ts";
 import { anthropicModel, assistant, MINUTE } from "./helpers.ts";
 
 const DELAY = 270_000;
@@ -82,11 +83,11 @@ function harness(promptTokens: number, model: Model<Api> = anthropicModel()) {
 }
 
 /** pi core's idle schedule: a decision every 270 s after the request while within its 30-minute limit. */
-async function simulatePiCore(h: ReturnType<typeof harness>, piAction: "warm" | "stop", until = 30 * MINUTE) {
+async function simulatePiCore(h: ReturnType<typeof harness>, piAction: "warm" | "stop") {
   const answers: Array<{ at: number; action: string | undefined }> = [];
   const start = h.now;
   let next = start + DELAY;
-  while (next <= start + until) {
+  while (next <= start + 30 * MINUTE) {
     await h.advance(next - h.now);
     const override = h.warmer.onDecision(piAction);
     const action = override ?? piAction;
@@ -132,7 +133,7 @@ test("96k+: pi warms to its 30-minute limit, then the extension takes over until
   for (const { options } of h.sent) {
     assert.equal(options.maxTokens, 1);
     assert.equal(options.maxRetries, 0);
-    assert.equal((options as { disableContinuation?: boolean }).disableContinuation, true);
+    assert.equal(options.disableContinuation, true);
     assert.equal(options.reasoning, "medium");
     assert.equal(options.sessionId, "s");
     assert.ok(options.signal instanceof AbortSignal);
@@ -142,7 +143,6 @@ test("96k+: pi warms to its 30-minute limit, then the extension takes over until
   for (let i = 1; i < all.length; i++) assert.ok(all[i] - all[i - 1] < 5 * MINUTE, `gap before ${all[i]}`);
   assert.ok(ours.at(-1)! <= 60 * MINUTE);
   assert.equal(h.timers.size, 0);
-  assert.equal(h.warmer.status.state, "inactive");
 });
 
 test("96k+ just under pi's economic threshold: overrides pi's 'stop' and still reaches 60 minutes", async () => {
@@ -202,15 +202,16 @@ test("timers stop on a new request, a new turn, a model switch and shutdown; all
     h.request();
     await simulatePiCore(h, "warm");
     await h.advance(5 * MINUTE); // takeover running (pi went silent at 27 min)
-    assert.equal(h.warmer.status.state, "warming", stop);
+    assert.equal(h.timers.size, 1, stop);
     assert.ok([...h.timers.values()].every((t) => t.unref), stop);
     const before = h.sent.length;
+    assert.ok(before > 0, stop);
     if (stop === "request") h.request();
-    else if (stop === "turn") h.warmer.cancel("new turn");
+    else if (stop === "turn") h.warmer.cancel();
     else if (stop === "model") {
       h.state.model = { provider: "anthropic", id: "claude-fable-5-2" };
-      h.warmer.reset("model switched");
-    } else h.warmer.reset("session shutdown");
+      h.warmer.reset();
+    } else h.warmer.reset();
     assert.equal(h.timers.size, 0, stop);
     await h.advance(60 * MINUTE);
     assert.equal(h.sent.length, before, stop);
@@ -226,7 +227,7 @@ test("a model switch detected at refresh time ends the takeover", async () => {
   h.state.model = { provider: "anthropic", id: "claude-fable-5-2" };
   await h.advance(60 * MINUTE);
   assert.equal(h.recorded.length, before);
-  assert.equal(h.warmer.status.reason, "model changed");
+  assert.equal(h.timers.size, 0);
 });
 
 test("a watchdog that fires after sleep does not warm an expired cache entry", async () => {
@@ -239,5 +240,5 @@ test("a watchdog that fires after sleep does not warm an expired cache entry", a
   timer.at += 60_000;
   await h.advance(DELAY + 120_000);
   assert.equal(h.sent.length, 0);
-  assert.equal(h.warmer.status.reason, "takeover deadline missed");
+  assert.equal(h.timers.size, 0);
 });

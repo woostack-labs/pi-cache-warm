@@ -2,24 +2,23 @@ import {
   getCacheWarmingRequestOptions,
   type Api,
   type AssistantMessage,
+  type CacheWarmingAction,
+  type Context,
   type Model,
   type SimpleStreamOptions,
-  type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { ineligibleReason, lastPromptTokens, warmTiming, withinHorizon } from "./policy.ts";
-
-export type CacheWarmingMode = "off" | "streaming" | "idle";
-export type WarmAction = "warm" | "stop";
+import type { CacheWarmingMode } from "@earendil-works/pi-coding-agent";
+import { isEligible, lastPromptTokens, warmTiming, withinHorizon } from "./policy.ts";
 
 /** The last real session request, exactly as pi sent it (and as pi's own warmer holds it). */
-export interface CapturedRequest {
+interface CapturedRequest {
   model: Model<Api>;
-  context: TranscriptContext;
+  context: Context;
   options: SimpleStreamOptions;
   startedAt: number;
 }
 
-type Timer = { unref?: () => unknown };
+type Timer = { unref(): unknown };
 
 /** Everything the warmer needs from pi; injected so the timing logic is testable with a fake clock. */
 export interface WarmerHost {
@@ -32,15 +31,9 @@ export interface WarmerHost {
   /** Global `cacheWarming` setting. */
   mode(): CacheWarmingMode;
   /** Send one request through pi's model runtime and resolve its final message. */
-  send(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions): Promise<AssistantMessage>;
+  send(model: Model<Api>, context: Context, options: SimpleStreamOptions): Promise<AssistantMessage>;
   /** Persist a successful refresh as a `cache_warm` usage entry. */
   record(message: AssistantMessage): void;
-}
-
-export interface WarmerStatus {
-  state: "inactive" | "watching" | "warming";
-  reason?: string;
-  warms: number;
 }
 
 interface Takeover {
@@ -63,31 +56,23 @@ export class IdleWarmer {
   private request: CapturedRequest | undefined;
   private watchdog: Timer | undefined;
   private takeover: Takeover | undefined;
-  private warms = 0;
-  private lastReason = "waiting for first request";
   private readonly host: WarmerHost;
 
   constructor(host: WarmerHost) {
     this.host = host;
   }
 
-  get status(): WarmerStatus {
-    if (this.takeover) return { state: "warming", warms: this.warms };
-    if (this.watchdog) return { state: "watching", warms: this.warms };
-    return { state: "inactive", reason: this.lastReason, warms: this.warms };
-  }
-
   /** A real session request started: it replaces the cache entry, so everything restarts from it. */
-  onRequest(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions): void {
-    this.stopTimers("new request");
+  onRequest(model: Model<Api>, context: Context, options: SimpleStreamOptions): void {
+    this.cancel();
     this.request = { model, context, options, startedAt: this.host.now() };
   }
 
   /** pi is about to refresh (or stop). Returns an override, or undefined to keep pi's decision. */
-  onDecision(piAction: WarmAction): WarmAction | undefined {
+  onDecision(piAction: CacheWarmingAction): CacheWarmingAction | undefined {
     if (this.takeover) return "stop";
     const request = this.request;
-    if (!request || this.invalidReason(request)) return undefined;
+    if (!request || !this.canWarm(request)) return undefined;
     const now = this.host.now();
     if (!withinHorizon(this.promptTokens(), request.startedAt, now)) return undefined;
     this.armWatchdog(request, now);
@@ -95,13 +80,18 @@ export class IdleWarmer {
   }
 
   /** Stop warming but keep the captured request (a new turn will replace it). */
-  cancel(reason: string): void {
-    this.stopTimers(reason);
+  cancel(): void {
+    if (this.watchdog) this.host.clearTimer(this.watchdog);
+    this.watchdog = undefined;
+    const takeover = this.takeover;
+    this.takeover = undefined;
+    if (takeover?.timer) this.host.clearTimer(takeover.timer);
+    takeover?.controller.abort();
   }
 
   /** Stop warming and forget the request: the context or model it belongs to is no longer current. */
-  reset(reason: string): void {
-    this.stopTimers(reason);
+  reset(): void {
+    this.cancel();
     this.request = undefined;
   }
 
@@ -113,56 +103,41 @@ export class IdleWarmer {
     }
   }
 
-  private invalidReason(request: CapturedRequest): string | undefined {
+  private canWarm(request: CapturedRequest): boolean {
     try {
-      return this.checkRequest(request);
+      const current = this.host.currentModel();
+      return (
+        this.host.mode() === "idle" &&
+        isEligible(request.model, request.options) &&
+        current?.provider === request.model.provider &&
+        current.id === request.model.id &&
+        this.host.isIdle()
+      );
     } catch {
-      // pi throws on a stale extension context once its session is disposed or replaced.
-      return "session ended";
+      return false; // pi throws on a stale extension context once its session is disposed or replaced
     }
-  }
-
-  private checkRequest(request: CapturedRequest): string | undefined {
-    const mode = this.host.mode();
-    if (mode !== "idle") return mode === "off" ? "cache warming disabled" : "idle warming disabled";
-    const ineligible = ineligibleReason(request.model, request.options);
-    if (ineligible) return ineligible;
-    const current = this.host.currentModel();
-    if (!current || current.provider !== request.model.provider || current.id !== request.model.id) {
-      return "model changed";
-    }
-    if (!this.host.isIdle()) return "agent is running";
-    return undefined;
   }
 
   private armWatchdog(request: CapturedRequest, decidedAt: number): void {
-    const timing = warmTiming(request.model, request.options);
-    if (!timing) return;
+    const timing = warmTiming(request.model, request.options)!;
     if (this.watchdog) this.host.clearTimer(this.watchdog);
     // pi's next decision comes one interval after its refresh completes. If it has not come by the time pi's
     // own refresh deadline would pass, pi has stopped; take over while the entry is still alive.
     const fireAt = decidedAt + timing.delayMs + timing.graceMs;
-    const watchdog = this.host.setTimer(() => {
-      if (this.watchdog !== watchdog) return;
+    this.watchdog = this.host.setTimer(() => {
       this.watchdog = undefined;
-      if (this.takeover || this.request !== request) return;
-      if (this.host.now() > fireAt + timing.graceMs) {
-        this.lastReason = "takeover deadline missed";
-        return;
-      }
+      if (this.host.now() > fireAt + timing.graceMs) return; // too late (after sleep): a full cache write
       this.takeover = { controller: new AbortController(), nextWarmAt: this.host.now() };
       void this.refresh(request, this.takeover);
     }, fireAt - decidedAt);
-    watchdog.unref?.();
-    this.watchdog = watchdog;
+    this.watchdog.unref();
   }
 
   private async refresh(request: CapturedRequest, takeover: Takeover): Promise<void> {
-    takeover.timer = undefined;
     if (!this.validTakeover(request, takeover)) return;
     const timing = warmTiming(request.model, request.options)!;
     if (this.host.now() > takeover.nextWarmAt + timing.graceMs) {
-      this.endTakeover("cache refresh deadline missed");
+      this.cancel();
       return;
     }
     try {
@@ -174,7 +149,6 @@ export class IdleWarmer {
       if (!this.validTakeover(request, takeover)) return;
       if (message.stopReason !== "error" && message.stopReason !== "aborted") {
         this.host.record(message);
-        this.warms++;
       }
     } catch {
       // Best-effort, like pi's own refreshes.
@@ -182,41 +156,17 @@ export class IdleWarmer {
     if (this.takeover !== takeover) return;
     takeover.nextWarmAt = this.host.now() + timing.delayMs;
     if (!withinHorizon(this.promptTokens(), request.startedAt, takeover.nextWarmAt)) {
-      this.endTakeover("idle horizon reached");
+      this.cancel();
       return;
     }
-    const timer = this.host.setTimer(() => void this.refresh(request, takeover), timing.delayMs);
-    timer.unref?.();
-    takeover.timer = timer;
+    takeover.timer = this.host.setTimer(() => void this.refresh(request, takeover), timing.delayMs);
+    takeover.timer.unref();
   }
 
   private validTakeover(request: CapturedRequest, takeover: Takeover): boolean {
     if (this.takeover !== takeover) return false;
-    const reason =
-      this.request !== request
-        ? "new request"
-        : (this.invalidReason(request) ??
-          (withinHorizon(this.promptTokens(), request.startedAt, this.host.now())
-            ? undefined
-            : "idle horizon reached"));
-    if (!reason) return true;
-    this.endTakeover(reason);
+    if (this.canWarm(request) && withinHorizon(this.promptTokens(), request.startedAt, this.host.now())) return true;
+    this.cancel();
     return false;
-  }
-
-  private endTakeover(reason: string): void {
-    const takeover = this.takeover;
-    if (!takeover) return;
-    this.takeover = undefined;
-    if (takeover.timer) this.host.clearTimer(takeover.timer);
-    takeover.controller.abort();
-    this.lastReason = reason;
-  }
-
-  private stopTimers(reason: string): void {
-    if (this.watchdog) this.host.clearTimer(this.watchdog);
-    this.watchdog = undefined;
-    this.endTakeover(reason);
-    this.lastReason = reason;
   }
 }
