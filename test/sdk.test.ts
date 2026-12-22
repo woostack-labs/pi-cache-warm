@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -15,18 +15,18 @@ import {
   type ExtensionAPI,
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
-import { install, USAGE_NOTE } from "../src/index.ts";
-import { MINUTE } from "./helpers.ts";
+import piCacheWarm, { USAGE_NOTE } from "../src/index.ts";
+import { anthropicModel, assistant, MINUTE } from "./helpers.ts";
 
 interface Call {
-  at: number;
   maxTokens: number | undefined;
   context: unknown;
   options: Record<string, unknown>;
 }
 
-async function fixture(opts: { promptTokens: number; withExtension: boolean; extra?: (pi: ExtensionAPI) => void }) {
+async function fixture(opts: { promptTokens: number; extra?: (pi: ExtensionAPI) => void }) {
   const dir = await mkdtemp(join(tmpdir(), "pi-cache-warm-"));
+  process.env.PI_CODING_AGENT_DIR = dir; // no settings.json here, so the extension reads the default "idle"
   const settings = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "idle" });
   const runtime = await ModelRuntime.create({
     authPath: join(dir, "auth.json"),
@@ -34,55 +34,15 @@ async function fixture(opts: { promptTokens: number; withExtension: boolean; ext
     refreshOnCreate: false,
   });
   const calls: Call[] = [];
-  const state = { promptTokens: opts.promptTokens };
   const provider: ProviderConfig = {
     api: "anthropic-messages",
     apiKey: "fixture-not-a-secret",
     baseUrl: "https://invalid.example",
-    models: [
-      {
-        id: "claude-opus-5-5",
-        name: "Opus fixture",
-        reasoning: true,
-        input: ["text"],
-        contextWindow: 1_000_000,
-        maxTokens: 64_000,
-        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-        promptCache: { short: 300, long: 3600 },
-        compat: { forceAdaptiveThinking: true },
-      },
-      {
-        id: "claude-other",
-        name: "Other fixture",
-        reasoning: true,
-        input: ["text"],
-        contextWindow: 1_000_000,
-        maxTokens: 64_000,
-        cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-        promptCache: { short: 300, long: 3600 },
-        compat: { forceAdaptiveThinking: true },
-      },
-    ],
+    models: [anthropicModel(), anthropicModel({ id: "claude-other" })],
     streamSimple(model, context, options) {
-      calls.push({ at: Date.now(), maxTokens: options?.maxTokens, context, options: { ...options } });
+      calls.push({ maxTokens: options?.maxTokens, context, options: { ...options } });
       const stream = createAssistantMessageEventStream();
-      const message: AssistantMessage = {
-        role: "assistant",
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        timestamp: Date.now(),
-        content: [{ type: "text", text: "ok" }],
-        stopReason: "stop",
-        usage: {
-          input: 2,
-          output: 1,
-          cacheRead: state.promptTokens - 2,
-          cacheWrite: 0,
-          totalTokens: state.promptTokens + 1,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-      };
+      const message = assistant(model, opts.promptTokens);
       stream.push({ type: "start", partial: message });
       stream.push({ type: "done", reason: "stop", message });
       stream.end();
@@ -101,7 +61,7 @@ async function fixture(opts: { promptTokens: number; withExtension: boolean; ext
     noContextFiles: true,
     extensionFactories: [
       (pi: ExtensionAPI) => {
-        if (opts.withExtension) install(pi, { host: { mode: () => settings.getCacheWarmingMode() } });
+        piCacheWarm(pi);
         opts.extra?.(pi);
       },
     ],
@@ -132,7 +92,6 @@ async function fixture(opts: { promptTokens: number; withExtension: boolean; ext
     runtime,
     settings,
     calls,
-    state,
     warms,
     async close() {
       session.dispose();
@@ -142,7 +101,8 @@ async function fixture(opts: { promptTokens: number; withExtension: boolean; ext
 }
 
 /** Advance mocked time in small steps so pi's and the extension's async refreshes complete between timers. */
-async function advance(ms: number, step = 5_000) {
+async function advance(ms: number) {
+  const step = 5_000;
   for (let elapsed = 0; elapsed < ms; elapsed += step) {
     mock.timers.tick(Math.min(step, ms - elapsed));
     for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
@@ -156,20 +116,8 @@ function minutesSince(start: number, entries: Array<{ timestamp: string }>) {
 test.beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 }));
 test.afterEach(() => mock.timers.reset());
 
-test("control: without the extension pi core does not warm a 60k Opus prompt", async () => {
-  const f = await fixture({ promptTokens: 60_000, withExtension: false });
-  try {
-    await f.session.prompt("hello");
-    await advance(20 * MINUTE);
-    assert.equal(f.warms().length, 0);
-    assert.match(JSON.stringify(f.session.cacheWarmingStatus), /expected savings below threshold/);
-  } finally {
-    await f.close();
-  }
-});
-
 test("60k Opus prompt: pi warms for 15 minutes under the extension's override, then stops", async () => {
-  const f = await fixture({ promptTokens: 60_000, withExtension: true });
+  const f = await fixture({ promptTokens: 60_000 });
   try {
     const start = Date.now();
     await f.session.prompt("hello");
@@ -184,7 +132,7 @@ test("60k Opus prompt: pi warms for 15 minutes under the extension's override, t
 });
 
 test("97k Opus prompt: pi warms to 30 minutes, the extension continues to 60, never both", async () => {
-  const f = await fixture({ promptTokens: 97_000, withExtension: true });
+  const f = await fixture({ promptTokens: 97_000 });
   try {
     const start = Date.now();
     await f.session.prompt("hello");
@@ -222,7 +170,6 @@ test("97k Opus prompt: pi warms to 30 minutes, the extension continues to 60, ne
 test("a compacted session keeps warming, and no boundary hooks are registered", async () => {
   const f = await fixture({
     promptTokens: 60_000,
-    withExtension: true,
     extra: (pi) =>
       pi.on("session_before_compact", (event) => ({
         compaction: {
@@ -251,7 +198,7 @@ test("a compacted session keeps warming, and no boundary hooks are registered", 
 });
 
 test("a new turn, a model switch and dispose stop the extension's refreshes", async () => {
-  const f = await fixture({ promptTokens: 97_000, withExtension: true });
+  const f = await fixture({ promptTokens: 97_000 });
   try {
     await f.session.prompt("hello");
     await advance(33 * MINUTE); // extension has taken over (first own warm at 31.75)

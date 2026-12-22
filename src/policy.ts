@@ -34,7 +34,6 @@ export function withinHorizon(promptTokens: number, startedAt: number, now: numb
 }
 
 export interface WarmTiming {
-  ttlMs: number;
   /** Refresh interval, as pi computes it (90% of the TTL, keeping at least 10 s of margin). */
   delayMs: number;
   /** Half of the pre-expiry margin: how late a refresh may run before it is likely a full cache write. */
@@ -42,17 +41,16 @@ export interface WarmTiming {
 }
 
 /**
- * Why this extension must not warm `model` with `options`, or undefined when it may. Only Anthropic chats on
- * the Messages API qualify, and only requests pi itself would consider replayable with a known cache lifetime.
+ * Whether this extension may warm `model` with `options`. Only Anthropic chats on the Messages API qualify, and
+ * only requests pi itself would consider replayable with a known cache lifetime.
  */
-export function ineligibleReason(
-  model: Model<Api>,
-  options: SimpleStreamOptions | undefined,
-): string | undefined {
-  if (model.provider !== "anthropic" || model.api !== "anthropic-messages") return "not an Anthropic chat";
-  if (!isCacheWarmingReplayable(model, options)) return "request cannot be replayed safely";
-  if (!warmTiming(model, options)) return "cache lifetime unavailable";
-  return undefined;
+export function isEligible(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
+  return (
+    model.provider === "anthropic" &&
+    model.api === "anthropic-messages" &&
+    isCacheWarmingReplayable(model, options) &&
+    warmTiming(model, options) !== undefined
+  );
 }
 
 export function warmTiming(
@@ -63,7 +61,7 @@ export function warmTiming(
   if (ttlMs === undefined) return undefined;
   const delayMs = getCacheWarmingDelayMs(ttlMs);
   if (delayMs === undefined) return undefined;
-  return { ttlMs, delayMs, graceMs: Math.floor((ttlMs - delayMs) / 2) };
+  return { delayMs, graceMs: Math.floor((ttlMs - delayMs) / 2) };
 }
 
 interface BranchEntryLike {
@@ -85,6 +83,5 @@ export function lastPromptTokens(entries: readonly BranchEntryLike[]): number {
 
 /** pi's refresh requests: one output token, no continuation, no retries (see getCacheWarmingRequestOptions). */
 export function isWarmRequest(options: SimpleStreamOptions | undefined): boolean {
-  const o = options as (SimpleStreamOptions & { disableContinuation?: boolean }) | undefined;
-  return o?.maxTokens === 1 && o.disableContinuation === true && o.maxRetries === 0;
+  return options?.maxTokens === 1 && options.disableContinuation === true && options.maxRetries === 0;
 }
